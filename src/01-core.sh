@@ -26,6 +26,8 @@ CFOPT_SERVICE="/etc/systemd/system/sbm-cfopt.service"
 CFOPT_TIMER="/etc/systemd/system/sbm-cfopt.timer"
 CFOPT_CRON_PERIODIC="/etc/periodic/weekly/sbm-cfopt"
 CFOPT_CRON_D="/etc/cron.d/sbm-cfopt"
+# 可选 BBR + fq：独立 sysctl 文件，文件内记录开启前的值，关闭或卸载时据此恢复。
+TCP_BBR_SYSCTL_FILE="/etc/sysctl.d/99-sbm-bbr.conf"
 XRAY_CONFIG_DIR="/etc/xray"
 XRAY_CONFIG_FILE="${XRAY_CONFIG_DIR}/config.json"
 SINGBOX_OPENRC_SERVICE="/etc/init.d/sing-box"
@@ -77,6 +79,21 @@ REALITY_SNI_LIST=(
     "www.samsung.com"
     "www.sony.com"
     "www.oracle.com"
+    # 地区站点：同地区 VPS 延迟更低，仍按实测成功率与延迟参与排序。
+    "www.sony.jp"
+    "www.honda.co.jp"
+    "www.mandarinoriental.com"
+    "www.hku.hk"
+    "www.changiairport.com"
+    "www.smu.edu.sg"
+    "www.asus.com"
+    "www.evaair.com"
+    "www.naver.com"
+    "www.koreanair.com"
+    "www.ups.com"
+    "www.airbnb.com"
+    "www.nokia.com"
+    "www.cam.ac.uk"
 )
 
 # 同网段邻居域名扫描是可选来源，仅在用户主动执行时访问以下第三方接口。

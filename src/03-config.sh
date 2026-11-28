@@ -773,8 +773,7 @@ ARGO_EOF
             "tag": "hysteria2-in",
             "listen": "::",
             "listen_port": ${HY2_PORT},
-            "up_mbps": 100,
-            "down_mbps": 100,
+            "ignore_client_bandwidth": true,
             "users": [
                 {
                     "password": ${json_hy2_password}
@@ -894,7 +893,58 @@ RESOLVER_EOF
 )
     fi
 
-    cat > "$CONFIG_FILE" << SINGBOX_EOF
+    # 路由安全规则（route action 需要 sing-box 1.11+，旧内核保持原样）：
+    # 拒绝 BT 与出站 SMTP 25，并拒绝经代理访问内网、链路本地、CGNAT 与云元数据地址。
+    # 本机回环保持可达：sbm verify 与内核升级的运行验证都经代理访问 127.0.0.1 上的临时测试服务。
+    # resolve 让域名目标也按解析结果判断；非默认出站 IP 优先级沿用同一 strategy。
+    local route_section="" resolve_fields="" singbox_version=""
+    if singbox_version=$(installed_singbox_version 2>/dev/null) && [[ -n "$singbox_version" ]] \
+        && version_at_least "$singbox_version" 1.11.0; then
+        if [[ "$outbound_ip_strategy" != "default" ]]; then
+            resolve_fields=",
+                \"server\": \"local\",
+                \"strategy\": \"${outbound_ip_strategy}\""
+        fi
+        route_section=$(cat << ROUTE_EOF
+,
+    "route": {
+        "rules": [
+            {
+                "action": "sniff"
+            },
+            {
+                "protocol": "bittorrent",
+                "action": "reject"
+            },
+            {
+                "port": [25],
+                "action": "reject"
+            },
+            {
+                "action": "resolve"${resolve_fields}
+            },
+            {
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "100.64.0.0/10",
+                    "169.254.0.0/16",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "fc00::/7",
+                    "fe80::/10"
+                ],
+                "action": "reject"
+            }
+        ]
+    }
+ROUTE_EOF
+)
+    fi
+
+    # 先写同目录临时文件并校验，通过后再原子替换；校验失败时原配置保持不变。
+    local staged_config
+    staged_config=$(mktemp "${CONFIG_FILE}.XXXXXX") || error "无法创建临时配置文件"
+    cat > "$staged_config" << SINGBOX_EOF
 {
     "log": {
         "level": "warn",
@@ -912,21 +962,25 @@ ${inbounds_joined}
             "type": "block",
             "tag": "block"
         }
-    ]
+    ]${route_section}
 }
 SINGBOX_EOF
 
-    chmod 600 "$CONFIG_FILE"
-    chown root:root "$CONFIG_FILE"
+    chmod 600 "$staged_config"
+    chown root:root "$staged_config"
 
     local check_output
-    if check_output=$(run_singbox check -c "$CONFIG_FILE" 2>&1); then
-        success "配置校验通过"
-    else
-        warn "配置校验失败，详细信息:"
+    if ! check_output=$(run_singbox check -c "$staged_config" 2>&1); then
+        rm -f "$staged_config"
+        warn "配置校验失败，原配置未改动，详细信息:"
         echo -e "${RED}${check_output}${NC}"
         error "请检查上方错误并修复后重试"
     fi
+    if ! mv -f "$staged_config" "$CONFIG_FILE"; then
+        rm -f "$staged_config"
+        error "配置替换失败，原配置未改动"
+    fi
+    success "配置校验通过"
 }
 
 systemd_hardening_block() {

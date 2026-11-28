@@ -78,6 +78,8 @@ CFOPT_SERVICE="/etc/systemd/system/sbm-cfopt.service"
 CFOPT_TIMER="/etc/systemd/system/sbm-cfopt.timer"
 CFOPT_CRON_PERIODIC="/etc/periodic/weekly/sbm-cfopt"
 CFOPT_CRON_D="/etc/cron.d/sbm-cfopt"
+# 可选 BBR + fq：独立 sysctl 文件，文件内记录开启前的值，关闭或卸载时据此恢复。
+TCP_BBR_SYSCTL_FILE="/etc/sysctl.d/99-sbm-bbr.conf"
 XRAY_CONFIG_DIR="/etc/xray"
 XRAY_CONFIG_FILE="${XRAY_CONFIG_DIR}/config.json"
 SINGBOX_OPENRC_SERVICE="/etc/init.d/sing-box"
@@ -129,6 +131,21 @@ REALITY_SNI_LIST=(
     "www.samsung.com"
     "www.sony.com"
     "www.oracle.com"
+    # 地区站点：同地区 VPS 延迟更低，仍按实测成功率与延迟参与排序。
+    "www.sony.jp"
+    "www.honda.co.jp"
+    "www.mandarinoriental.com"
+    "www.hku.hk"
+    "www.changiairport.com"
+    "www.smu.edu.sg"
+    "www.asus.com"
+    "www.evaair.com"
+    "www.naver.com"
+    "www.koreanair.com"
+    "www.ups.com"
+    "www.airbnb.com"
+    "www.nokia.com"
+    "www.cam.ac.uk"
 )
 
 # 同网段邻居域名扫描是可选来源，仅在用户主动执行时访问以下第三方接口。
@@ -4550,8 +4567,7 @@ ARGO_EOF
             "tag": "hysteria2-in",
             "listen": "::",
             "listen_port": ${HY2_PORT},
-            "up_mbps": 100,
-            "down_mbps": 100,
+            "ignore_client_bandwidth": true,
             "users": [
                 {
                     "password": ${json_hy2_password}
@@ -4671,7 +4687,58 @@ RESOLVER_EOF
 )
     fi
 
-    cat > "$CONFIG_FILE" << SINGBOX_EOF
+    # 路由安全规则（route action 需要 sing-box 1.11+，旧内核保持原样）：
+    # 拒绝 BT 与出站 SMTP 25，并拒绝经代理访问内网、链路本地、CGNAT 与云元数据地址。
+    # 本机回环保持可达：sbm verify 与内核升级的运行验证都经代理访问 127.0.0.1 上的临时测试服务。
+    # resolve 让域名目标也按解析结果判断；非默认出站 IP 优先级沿用同一 strategy。
+    local route_section="" resolve_fields="" singbox_version=""
+    if singbox_version=$(installed_singbox_version 2>/dev/null) && [[ -n "$singbox_version" ]] \
+        && version_at_least "$singbox_version" 1.11.0; then
+        if [[ "$outbound_ip_strategy" != "default" ]]; then
+            resolve_fields=",
+                \"server\": \"local\",
+                \"strategy\": \"${outbound_ip_strategy}\""
+        fi
+        route_section=$(cat << ROUTE_EOF
+,
+    "route": {
+        "rules": [
+            {
+                "action": "sniff"
+            },
+            {
+                "protocol": "bittorrent",
+                "action": "reject"
+            },
+            {
+                "port": [25],
+                "action": "reject"
+            },
+            {
+                "action": "resolve"${resolve_fields}
+            },
+            {
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "100.64.0.0/10",
+                    "169.254.0.0/16",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "fc00::/7",
+                    "fe80::/10"
+                ],
+                "action": "reject"
+            }
+        ]
+    }
+ROUTE_EOF
+)
+    fi
+
+    # 先写同目录临时文件并校验，通过后再原子替换；校验失败时原配置保持不变。
+    local staged_config
+    staged_config=$(mktemp "${CONFIG_FILE}.XXXXXX") || error "无法创建临时配置文件"
+    cat > "$staged_config" << SINGBOX_EOF
 {
     "log": {
         "level": "warn",
@@ -4689,21 +4756,25 @@ ${inbounds_joined}
             "type": "block",
             "tag": "block"
         }
-    ]
+    ]${route_section}
 }
 SINGBOX_EOF
 
-    chmod 600 "$CONFIG_FILE"
-    chown root:root "$CONFIG_FILE"
+    chmod 600 "$staged_config"
+    chown root:root "$staged_config"
 
     local check_output
-    if check_output=$(run_singbox check -c "$CONFIG_FILE" 2>&1); then
-        success "配置校验通过"
-    else
-        warn "配置校验失败，详细信息:"
+    if ! check_output=$(run_singbox check -c "$staged_config" 2>&1); then
+        rm -f "$staged_config"
+        warn "配置校验失败，原配置未改动，详细信息:"
         echo -e "${RED}${check_output}${NC}"
         error "请检查上方错误并修复后重试"
     fi
+    if ! mv -f "$staged_config" "$CONFIG_FILE"; then
+        rm -f "$staged_config"
+        error "配置替换失败，原配置未改动"
+    fi
+    success "配置校验通过"
 }
 
 systemd_hardening_block() {
@@ -7798,6 +7869,101 @@ do_reinstall() {
 }
 
 # ─── 卸载 ────────────────────────────────────────────────────
+# ─── 可选 TCP 拥塞控制 (BBR + fq) ─────────────────────────────
+# 输出 "拥塞控制 默认队列"，读取失败时为 unknown。
+tcp_bbr_current() {
+    local cc qdisc
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) || cc=""
+    qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null) || qdisc=""
+    printf '%s %s\n' "${cc:-unknown}" "${qdisc:-unknown}"
+}
+
+tcp_bbr_available() {
+    local list=/proc/sys/net/ipv4/tcp_available_congestion_control
+    grep -qw bbr "$list" 2>/dev/null && return 0
+    modprobe tcp_bbr 2>/dev/null || true
+    grep -qw bbr "$list" 2>/dev/null
+}
+
+# 读取文件中记录的开启前取值；$1 为 qdisc 或 cc。只接受内核参数名字符。
+tcp_bbr_recorded() {
+    local key="$1" value
+    value=$(sed -n "s/^# sbm-previous-${key}=//p" "$TCP_BBR_SYSCTL_FILE" 2>/dev/null | head -n 1)
+    [[ "$value" =~ ^[a-z0-9_]+$ ]] || return 1
+    printf '%s\n' "$value"
+}
+
+enable_tcp_bbr() {
+    local cc qdisc prev_cc prev_qdisc
+    command -v sysctl >/dev/null 2>&1 || { warn "缺少 sysctl，无法设置"; return 1; }
+    read -r cc qdisc < <(tcp_bbr_current)
+    # 重复开启时保留首次记录的原值，避免把 bbr 记成“原设置”。
+    prev_cc=$(tcp_bbr_recorded cc) || prev_cc="$cc"
+    prev_qdisc=$(tcp_bbr_recorded qdisc) || prev_qdisc="$qdisc"
+    if ! tcp_bbr_available; then
+        warn "当前内核不支持 BBR（需要 Linux 4.9+；OpenVZ/LXC 等容器通常无法修改）"
+        return 1
+    fi
+    if ! sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || \
+       ! sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1; then
+        [[ "$qdisc" =~ ^[a-z0-9_]+$ ]] && sysctl -w "net.core.default_qdisc=${qdisc}" >/dev/null 2>&1
+        [[ "$cc" =~ ^[a-z0-9_]+$ ]] && sysctl -w "net.ipv4.tcp_congestion_control=${cc}" >/dev/null 2>&1
+        warn "内核拒绝修改（容器类 VPS 常见），已保持原设置"
+        return 1
+    fi
+    mkdir -p "$(dirname "$TCP_BBR_SYSCTL_FILE")" || return 1
+    if ! cat > "$TCP_BBR_SYSCTL_FILE" << EOF
+# 由 sbm 写入；在 sbm「系统维护 → TCP 拥塞控制」中恢复，或卸载时自动恢复为以下原值。
+# sbm-previous-qdisc=${prev_qdisc}
+# sbm-previous-cc=${prev_cc}
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+    then
+        warn "写入 ${TCP_BBR_SYSCTL_FILE} 失败，重启后不会保持"
+        return 1
+    fi
+    chmod 644 "$TCP_BBR_SYSCTL_FILE" 2>/dev/null || true
+    success "已开启 BBR + fq，重启后保持（fq 对新建网卡队列生效，重启后覆盖全部网卡）"
+}
+
+# 仅恢复由 sbm 开启的设置；未开启时静默返回成功，供卸载调用。
+disable_tcp_bbr() {
+    local prev_cc prev_qdisc
+    [[ -f "$TCP_BBR_SYSCTL_FILE" ]] || return 0
+    prev_cc=$(tcp_bbr_recorded cc) || prev_cc=""
+    prev_qdisc=$(tcp_bbr_recorded qdisc) || prev_qdisc=""
+    rm -f "$TCP_BBR_SYSCTL_FILE" || return 1
+    [[ -n "$prev_qdisc" ]] && sysctl -w "net.core.default_qdisc=${prev_qdisc}" >/dev/null 2>&1
+    [[ -n "$prev_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=${prev_cc}" >/dev/null 2>&1
+    success "已恢复 TCP 拥塞控制原设置: ${prev_cc:-unknown} / ${prev_qdisc:-unknown}"
+}
+
+do_tcp_bbr_menu() {
+    local choice cc qdisc managed="否"
+    menu_header "系统维护 / TCP 拥塞控制"
+    read -r cc qdisc < <(tcp_bbr_current)
+    [[ -f "$TCP_BBR_SYSCTL_FILE" ]] && managed="是"
+    echo -e "  当前: 拥塞控制 ${BOLD}${cc}${NC} · 默认队列 ${BOLD}${qdisc}${NC} · 由 sbm 开启: ${managed}"
+    menu_section "设置"
+    menu_item 1 "开启 BBR + fq" "写入 ${TCP_BBR_SYSCTL_FILE}"
+    menu_item 2 "恢复原设置" "删除该文件并恢复开启前的值"
+    menu_back
+    prompt_menu_choice choice "  请选择: " "0 1 2" || return 0
+    case "$choice" in
+        1) enable_tcp_bbr || true ;;
+        2)
+            if [[ -f "$TCP_BBR_SYSCTL_FILE" ]]; then
+                disable_tcp_bbr || warn "恢复失败，请检查 ${TCP_BBR_SYSCTL_FILE}"
+            else
+                info "BBR 未由 sbm 开启，无需恢复"
+            fi
+            ;;
+        *) return 0 ;;
+    esac
+    press_enter
+}
+
 do_uninstall() {
     menu_header "系统维护 / 卸载"
     warn "即将卸载 sing-box 和 Argo 隧道"
@@ -7815,6 +7981,7 @@ do_uninstall() {
         engine_python remove-managed || { warn "受管版本清理未完成，停止卸载"; return 1; }
     fi
     disable_cfopt_auto 2>/dev/null || true
+    disable_tcp_bbr || warn "TCP 拥塞控制原设置未能恢复，请检查 ${TCP_BBR_SYSCTL_FILE}"
     rm -f "$ARGO_SERVICE"
     rm -f "$ARGO_OPENRC_SERVICE"
     rm -f "$SUBSCRIPTION_SERVICE"
@@ -7960,6 +8127,8 @@ render_maintenance_menu() {
     menu_section "重装与卸载"
     menu_action 5 do_reinstall "重新安装节点" "覆盖当前配置"
     menu_action 6 do_uninstall "卸载" "需再次确认"
+    menu_section "系统优化"
+    menu_action 7 do_tcp_bbr_menu "TCP 拥塞控制" "可选开启 BBR + fq / 恢复原设置"
 }
 
 maintenance_menu() {

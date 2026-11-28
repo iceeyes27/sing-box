@@ -112,6 +112,8 @@ render_maintenance_menu() {
     menu_section "重装与卸载"
     menu_action 5 do_reinstall "重新安装节点" "覆盖当前配置"
     menu_action 6 do_uninstall "卸载" "需再次确认"
+    menu_section "系统优化"
+    menu_action 7 do_tcp_bbr_menu "TCP 拥塞控制" "可选开启 BBR + fq / 恢复原设置"
 }
 
 maintenance_menu() {
